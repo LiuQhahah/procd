@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>local.procd</string>
+
+    <key>CFBundleName</key>
+    <string>procd</string>
+
+    <key>CFBundleDisplayName</key>
+    <string>procd</string>
+
+    <key>CFBundleExecutable</key>
+    <string>procd</string>
+
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+
+    <key>CFBundleShortVersionString</key>
+    <string>1.0</string>
+
+    <key>CFBundleVersion</key>
+    <string>1</string>
+
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+
+    <key>LSMinimumSystemVersion</key>
+    <string>13.0</string>
+
+    <!-- 后台常驻：不进 Dock、不占菜单栏 -->
+    <key>LSUIElement</key>
+    <true/>
+
+    <!-- procd 只用无需授权的系统接口（proc_pidinfo / proc_pid_rusage /
+         kqueue NOTE_EXIT / IOHIDSystem HIDIdleTime / CGSession / NSWorkspace），
+         所以这里不需要 NSAppleEventsUsageDescription 之类的 TCC 描述串。
+         保留 .app 打包是为了 LaunchServices 索引和将来可能的权限扩展。 -->
+</dict>
+</plist>

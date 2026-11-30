@@ -1,0 +1,7 @@
+.build/
+*.db
+*.db-wal
+*.db-shm
+*.db.lock
+events-*.jsonl
+.DS_Store
