@@ -26,6 +26,12 @@ procd 记三类原料，组合起来就能算：
 「前台时间扣掉空闲」和「进程存活总时长」是两个完全不同的数字，两个都能算出来，见
 [`tools/queries.sql`](tools/queries.sql)。
 
+最常用的那个问题（今天用了哪些软件、各多久）已经包成一条命令：
+
+```bash
+./tools/report.sh
+```
+
 ---
 
 ## 能做什么
@@ -34,27 +40,39 @@ procd 记三类原料，组合起来就能算：
 
 ### 1. 【主口径】今天每个 App 用了多久
 
-把相邻两次 `foreground` 之间的时间算给前一个 App，再扣掉中间的空闲/锁屏/睡眠：
+一条命令就够：
+
+```bash
+./tools/report.sh                 # 今天
+./tools/report.sh --yesterday     # 昨天
+./tools/report.sh --days 7        # 最近 7 天
+./tools/report.sh --date 2026-11-27 --top 5
+```
+
+口径：把相邻两次 `foreground` 之间的时间算给前一个 App，再扣掉中间的空闲/锁屏/睡眠。
+实测输出（本机 2026-11-30 09:26）：
+
+```
+   日期            App         分钟
+----------  -----------------  ----
+2026-11-30  Google Chrome       9.6
+2026-11-30  Firefox             8.6
+2026-11-30  WeChat              1.5
+2026-11-30  Microsoft Outlook   0.8
+2026-11-30  Microsoft Teams     0.5
+2026-11-30  iTerm2              0.2
+2026-11-30  ego lite            0.2
+2026-11-30  System Settings     0.0
+
+   日期     当天合计分钟  用过几个App
+----------  ------------  -----------
+2026-11-30          22.5            8
+```
+
+同一口径的完整版（含更多列、跨天对比）在 [`tools/queries.sql`](tools/queries.sql) 第 1 条：
 
 ```bash
 sqlite3 -header -column ~/.local/share/procd/procd.db < tools/queries.sql
-```
-
-第一条查询的输出（实测，本机 2026-11-27 18:07）：
-
-```
-   日期            App         前台分钟
-----------  -----------------  --------
-2026-11-27  Firefox               166.5
-2026-11-27  Google Chrome          81.7
-2026-11-27  WeChat                 50.3
-2026-11-27  Microsoft Teams        37.4
-2026-11-27  Notion                 26.6
-2026-11-27  ego lite               18.4
-2026-11-27  Multica                 8.9
-2026-11-27  Microsoft Outlook       4.5
-2026-11-26  Firefox                30.1
-2026-11-26  Google Chrome          26.3
 ```
 
 > **注意**：这个查询会把空闲/锁屏/睡眠三类区间**先合并去重再扣减**。
@@ -266,7 +284,7 @@ PROCD_SCAN_MS=1000 PROCD_IDLE_SEC=60 ./install.sh
 ### 直接跑（调试用）
 
 ```bash
-# 改完代码先跑这个 —— 编译 + 自检 + 查询食谱 + CLI 契约，四道门
+# 改完代码先跑这个 —— 编译 + 自检 + 查询食谱 + CLI 契约 + 保留策略 + 报告脚本，六道门
 ./check.sh
 
 # 前台跑，日志打到终端
@@ -297,6 +315,7 @@ MultiSink 部分失败不重复写、缓冲溢出丢最老且计数可见、系�
 | SQLite | `~/.local/share/procd/procd.db` |
 | JSONL | `~/.local/share/procd/events-YYYY-MM-DD.jsonl`（按天切分） |
 | 日志 | `~/Library/Logs/procd.log` |
+| 保留任务日志 | `~/Library/Logs/procd-retain.log` |
 | 单实例锁 | `~/.local/share/procd/procd.db.lock` |
 
 SQLite 用 WAL 模式，读的时候不会阻塞写入，可以随时开一个 `sqlite3` 查。
@@ -341,6 +360,17 @@ v1.1 起 daemon 启动时会从库里恢复「已记过 `procStart`、还没 `pr
 ```
 
 ---
+
+### 附带脚本
+
+| 脚本 | 干什么 |
+| --- | --- |
+| `check.sh` | 六道门：编译 / 自检 / 查询食谱 / CLI 契约 / 保留策略 / 报告脚本 |
+| `tools/report.sh` | 一句话回答「今天用了多久哪些软件」 |
+| `retain.sh` | 按天删过期数据（SQLite 行 + JSONL 文件），默认 90 天 |
+| `migrate-dedupe.sh` | 老库的一次性清理，删掉重复的 `procStart` |
+| `build.sh` / `install.sh` / `uninstall.sh` | 编译打包 / 安装 / 卸载 |
+| `paths.sh` | 所有路径的唯一来源，被上面几个脚本 source |
 
 ## 开销
 
@@ -501,6 +531,50 @@ NTP 校时可能把墙钟往回拨。原写法是「倒退就 `lastTsMs += 1`」
 
 ---
 
+## 数据保留策略
+
+procd 只追加、不改写历史，库会一直长。实测约 **61 MB/天**（SQLite 468 B/事件 +
+JSONL 372 B/事件），一年约 22 GB。
+
+`install.sh` 默认会装一个**每天 03:30 自动清理**的 launchd 任务（`local.procd.retain`），
+保留最近 **90 天**：
+
+```bash
+# 看保留任务状态
+launchctl print "gui/$(id -u)/local.procd.retain"
+
+# 看它上次跑了什么
+tail -20 ~/Library/Logs/procd-retain.log
+
+# 立刻手动跑一次
+launchctl kickstart "gui/$(id -u)/local.procd.retain"
+```
+
+想改保留天数，重装时给环境变量：
+
+```bash
+PROCD_RETAIN_DAYS=30 ./install.sh    # 只留 30 天
+PROCD_RETAIN_DAYS=0  ./install.sh    # 不装保留任务，自己管
+```
+
+也可以直接跑脚本（它不依赖 daemon，随时可用）：
+
+```bash
+./retain.sh                  # 保留 90 天
+./retain.sh --days 30        # 保留 30 天
+./retain.sh --dry-run        # 只看会删多少，不动数据
+./retain.sh --no-vacuum      # 删行但不重写库文件（省 IO，文件不会缩）
+```
+
+它会同时处理两处数据：删掉 SQLite 里过期的行（然后 `VACUUM` 把空间还给系统），
+删掉文件名日期过期的 `events-YYYY-MM-DD.jsonl`。
+
+> **它会拒绝非 procd 的库。** 判断依据是 `event` 表有没有 `pid` / `start_ms` /
+> `duration_ms` 三列 —— 光看 `kind` 是不够的，activityd 的库也有那一列，
+> 只看它会误删别人的数据。
+
+---
+
 ## 和 activityd 的关系
 
 两个独立项目，并列放置，互不影响：
@@ -521,18 +595,3 @@ NTP 校时可能把墙钟往回拨。原写法是「倒退就 `lastTsMs += 1`」
 ## 许可
 
 自用工具，随便改。
-
-### 数据保留策略
-
-procd **不会自动删数据**（只追加，不改写历史）。长期跑请自己定时归档，实测约 61 MB/天：
-
-```bash
-# 只留最近 90 天
-sqlite3 ~/.local/share/procd/procd.db "VACUUM INTO '/tmp/procd-backup.db'"
-sqlite3 ~/.local/share/procd/procd.db \
-  "DELETE FROM event WHERE ts_ms < (strftime('%s','now')-90*86400)*1000; VACUUM;"
-rm -f ~/.local/share/procd/events-*.jsonl   # 或按日期只删旧的
-```
-
-对账补记的 `procExit`（`src='reconcile'`）`duration_ms` 是 NULL —— 它们只用来「关掉」
-未配对身份，不会污染存活时长统计（`SUM` 自动忽略 NULL）。

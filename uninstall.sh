@@ -22,6 +22,10 @@ for a in "$@"; do
   esac
 done
 
+echo "▸ 停止保留任务"
+launchctl bootout "gui/$(id -u)/$RETAIN_LABEL" 2>/dev/null && echo "  ✓ 已停止" || echo "  · 本来就没装"
+if [ -f "$RETAIN_PLIST" ]; then rm -f "$RETAIN_PLIST"; echo "  ✓ $RETAIN_PLIST"; fi
+
 echo "▸ 停止服务"
 launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null && echo "  ✓ 已停止" || echo "  · 本来就没在跑"
 
@@ -43,10 +47,12 @@ if [ "$PURGE" -eq 1 ]; then
     echo "  · 不存在"
   fi
   [ -f "$LOG" ] && { rm -f "$LOG"; echo "  ✓ 已删除日志"; }
+  [ -f "$RETAIN_LOG" ] && { rm -f "$RETAIN_LOG"; echo "  ✓ 已删除保留任务日志"; }
 else
   echo
   echo "数据保留在: $DATA_DIR"
   echo "日志保留在: $LOG"
+  echo "保留任务日志: $RETAIN_LOG"
   echo "要连数据一起删: ./uninstall.sh --purge"
 fi
 

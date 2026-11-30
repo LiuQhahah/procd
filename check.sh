@@ -1,11 +1,11 @@
 #!/bin/bash
 # check.sh — procd 的唯一质量门。改完代码跑这一个就够了。
 #
-# 为什么需要它：这个项目没有 git、没有 CI、没有测试文件。历史上所有验证都是
-# 在 /tmp 里现写探针、跑完就扔 —— 于是「修好了」这件事没有任何东西守着。
-# 两轮评审修掉的 14 个 bug 里，一个都没有留下能变红的断言。
+# 为什么需要它：历史上所有验证都是在 /tmp 里现写探针、跑完就扔 —— 于是
+# 「修好了」这件事没有任何东西守着。三轮评审修掉的 20 多个 bug 里，一个都
+# 没有留下能变红的断言。
 #
-# 现在：`--selftest` 里 23 条回归断言 + 这个脚本的四道门。
+# 现在：`--selftest` 里 23 条回归断言 + 这个脚本的六道门。
 # 任何一道门变红就非零退出，可以直接挂 pre-commit 或 CI。
 set -uo pipefail
 
@@ -113,6 +113,88 @@ MISSING=$(./.build/bin/procd --help 2>&1 | grep -oE '^\s+--[a-z-]+' \
               grep -q "case \"$f\"" Sources/procd/main.swift || echo "$f"
             done)
 if [ -z "$MISSING" ]; then ok "帮助里的 flag 全部有实现"; else bad "帮助里有未实现的 flag: ${MISSING}"; fi
+
+# ── 门 5：保留策略 ───────────────────────────────────────────
+# retain.sh 是唯一会**删数据**的脚本，比任何读路径都危险。这里守住三件事：
+#   ① 过期行真的被删、新行真的还在（删少了没用，删多了是灾难）
+#   ② 过期 JSONL 文件被删、当天的还在
+#   ③ 别的库（比如 activityd）被拒绝 —— 它也有 event.kind，只看那个会误删
+step "保留策略"
+RDIR=$(mktemp -d -t procd-retain)
+RDB="$RDIR/t.db"
+./.build/bin/procd --db "$RDB" --jsonl-dir "$RDIR" --selftest >/dev/null 2>&1
+
+OLD_MS=$(( ($(date +%s) - 10 * 86400) * 1000 ))
+NEW_MS=$(( ($(date +%s) - 1 * 3600) * 1000 ))
+sqlite3 "$RDB" "
+  INSERT INTO event (ts_ms,kind,pid,start_ms,src) VALUES ($OLD_MS,'procStart',11111,1,'scan');
+  INSERT INTO event (ts_ms,kind,pid,start_ms,src) VALUES ($NEW_MS,'procStart',22222,2,'scan');
+  INSERT INTO event (ts_ms,kind,pid,start_ms,src) VALUES ($NEW_MS,'procExit',33333,3,'kqueue');
+"
+OLD_JSONL="$RDIR/events-$(date -v-10d +%Y-%m-%d).jsonl"
+NEW_JSONL="$RDIR/events-$(date +%Y-%m-%d).jsonl"
+echo '{"kind":"procStart"}' > "$OLD_JSONL"
+echo '{"kind":"procStart"}' > "$NEW_JSONL"
+
+if ./retain.sh --days 1 --jsonl-dir "$RDIR" "$RDB" >/tmp/procd-retain.out 2>&1; then
+  LEFT_OLD=$(sqlite3 "$RDB" "SELECT COUNT(*) FROM event WHERE ts_ms < $NEW_MS;")
+  LEFT_NEW=$(sqlite3 "$RDB" "SELECT COUNT(*) FROM event WHERE ts_ms >= $NEW_MS;")
+  [ "$LEFT_OLD" -eq 0 ] && ok "过期行已删除" || bad "过期行还有 ${LEFT_OLD} 条没删"
+  [ "$LEFT_NEW" -gt 0 ] && ok "近期行保留（${LEFT_NEW} 条）" || bad "近期行被误删了"
+  [ ! -f "$OLD_JSONL" ] && ok "过期 JSONL 已删除" || bad "过期 JSONL 还在: $OLD_JSONL"
+  [ -f "$NEW_JSONL" ] && ok "当天 JSONL 保留" || bad "当天 JSONL 被误删了"
+else
+  bad "retain.sh 执行失败"; sed -n '1,5p' /tmp/procd-retain.out
+fi
+
+# activityd 的库形状：有 event.kind，但没有 pid/start_ms/duration_ms
+ADB="$RDIR/activityd.db"
+sqlite3 "$ADB" "CREATE TABLE event (id INTEGER PRIMARY KEY, ts_ms INTEGER NOT NULL, kind TEXT NOT NULL, app TEXT, bundle TEXT, content TEXT); INSERT INTO event (ts_ms,kind) VALUES (1,'key');"
+if ./retain.sh --days 1 --jsonl-dir "$RDIR" "$ADB" >/dev/null 2>&1; then
+  bad "retain.sh 竟然接受了 activityd 形状的库 —— 会误删别人的数据"
+else
+  ok "拒绝非 procd 的库（activityd 也有 event.kind，不能只看那个）"
+fi
+rm -rf "$RDIR"
+
+# ── 门 6：报告脚本 ───────────────────────────────────────────
+# tools/report.sh 是用户真正会跑的那个命令，它坏了等于功能没交付。
+# 造一个已知答案的临时库，检查输出里有没有那个 App、分钟数对不对。
+step "报告脚本"
+PDIR=$(mktemp -d -t procd-report)
+PDB="$PDIR/t.db"
+./.build/bin/procd --db "$PDB" --jsonl-dir "$PDIR" --selftest >/dev/null 2>&1
+BASE=$(( ($(date +%s) - 3600) * 1000 ))
+# 时间线（分钟偏移）：A 占 0→10，其中 3→7 是空闲，所以 A 只算 6 分钟。
+# 这条「扣掉 away」是主口径的核心，不造出空闲区间就测不到 —— 曾经把它
+# 简化成 SUM(next_ts - ts_ms) 时，门 6 依然是绿的。
+sqlite3 "$PDB" "
+  INSERT INTO event (ts_ms,kind,app,bundle,src) VALUES ($BASE,'foreground','TestAppA','com.test.a','workspace');
+  INSERT INTO event (ts_ms,kind,src) VALUES ($((BASE + 180000)),'idleStart','idle');
+  INSERT INTO event (ts_ms,kind,src) VALUES ($((BASE + 420000)),'idleEnd','idle');
+  INSERT INTO event (ts_ms,kind,app,bundle,src) VALUES ($((BASE + 600000)),'foreground','TestAppB','com.test.b','workspace');
+  INSERT INTO event (ts_ms,kind,app,bundle,src) VALUES ($((BASE + 1200000)),'foreground','TestAppC','com.test.c','workspace');
+"
+# A：0→10 分钟，扣掉 3→7 的空闲 = 6 分钟。B：10→20 分钟无中断 = 10 分钟。
+# C 之后没有下一个事件，按口径不计。
+if OUT=$(./tools/report.sh --db "$PDB" --top 5 2>&1); then
+  printf '%s' "$OUT" | grep -q 'TestAppA' && ok "报告里出现 TestAppA" || bad "报告里没有 TestAppA"
+  A_MIN=$(printf '%s\n' "$OUT" | awk '/TestAppA/{print $3; exit}')
+  B_MIN=$(printf '%s\n' "$OUT" | awk '/TestAppB/{print $3; exit}')
+  if [ "$A_MIN" = "6.0" ] || [ "$A_MIN" = "6" ]; then
+    ok "TestAppA 算出 6 分钟（10 分钟前台 − 4 分钟空闲）"
+  else
+    bad "TestAppA 算出 ${A_MIN:-?} 分钟，应为 6.0（没扣掉空闲就会是 10.0）"
+  fi
+  if [ "$B_MIN" = "10.0" ] || [ "$B_MIN" = "10" ]; then
+    ok "TestAppB 算出 10 分钟（无中断）"
+  else
+    bad "TestAppB 算出 ${B_MIN:-?} 分钟，应为 10.0"
+  fi
+else
+  bad "report.sh 执行失败"; printf '%s\n' "$OUT" | head -5
+fi
+rm -rf "$PDIR"
 
 # ── 结果 ─────────────────────────────────────────────────────
 printf '\n'

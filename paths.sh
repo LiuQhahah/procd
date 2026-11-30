@@ -20,3 +20,13 @@ LOG="$HOME/Library/Logs/procd.log"
 PLIST_DIR="$HOME/Library/LaunchAgents"
 PLIST="$PLIST_DIR/local.procd.plist"
 LABEL="local.procd"
+
+# 保留策略（retain.sh + 每天 03:30 的 launchd 任务）
+#
+# retain.sh 和它 source 的 paths.sh 一起被复制到 DATA_DIR：launchd 任务的
+# 可执行路径必须是稳定的绝对路径，指向源码目录会在 checkout 被移动/删除后失效。
+# 两个文件放一起，retain.sh 里的 `. "$HERE/paths.sh"` 就还能找到。
+RETAIN_SH="$DATA_DIR/retain.sh"
+RETAIN_LABEL="local.procd.retain"
+RETAIN_PLIST="$PLIST_DIR/local.procd.retain.plist"
+RETAIN_LOG="$HOME/Library/Logs/procd-retain.log"

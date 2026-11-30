@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>local.procd.retain</string>
+
+    <!-- 每天跑一次保留策略，删掉过期的行和 JSONL 文件。
+         时间选在凌晨 03:30：这台机器那时基本不在用，VACUUM 重写库文件
+         不会和人的操作抢 IO（实测 38 MB 库 VACUUM 只要 0.02 秒，代价本来就小，
+         但没必要在白天做）。 -->
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/bash</string>
+        <string>__RETAIN_SH__</string>
+        <string>--days</string>
+        <string>__RETAIN_DAYS__</string>
+    </array>
+
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Hour</key>
+        <integer>3</integer>
+        <key>Minute</key>
+        <integer>30</integer>
+    </dict>
+
+    <!-- 一次性任务，不是常驻服务：跑完就退出，不要 KeepAlive。
+         错过的时间点（比如当时机器在睡眠）会在下次唤醒后补跑一次，
+         这正是我们要的 —— launchd 的 StartCalendarInterval 自带这个语义。 -->
+    <key>RunAtLoad</key>
+    <false/>
+
+    <key>ProcessType</key>
+    <string>Background</string>
+
+    <key>StandardOutPath</key>
+    <string>__RETAIN_LOG__</string>
+    <key>StandardErrorPath</key>
+    <string>__RETAIN_LOG__</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/usr/bin:/bin:/usr/sbin:/sbin</string>
+    </dict>
+</dict>
+</plist>

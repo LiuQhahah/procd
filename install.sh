@@ -15,6 +15,8 @@ BUILT_APP="$HERE/.build/procd.app"
 . "$HERE/paths.sh"
 SCAN_MS="${PROCD_SCAN_MS:-1000}"
 IDLE_SEC="${PROCD_IDLE_SEC:-60}"
+# 0 = 不装保留任务（想自己管数据的人用这个）
+RETAIN_DAYS="${PROCD_RETAIN_DAYS:-90}"
 LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
 
 if [ ! -x "$BUILT_APP/Contents/MacOS/procd" ]; then
@@ -44,6 +46,27 @@ sed -e "s|__BIN__|$BIN|g" \
 
 plutil -lint "$PLIST" >/dev/null || { echo "✗ plist 语法错误" >&2; exit 1; }
 
+# 保留策略：脚本装到 DATA_DIR（launchd 需要稳定的绝对路径，指源码目录会在
+# checkout 移动后失效），再挂一个每天 03:30 的定时任务。
+if [ "$RETAIN_DAYS" -gt 0 ] 2>/dev/null; then
+  echo "▸ 安装保留策略（保留最近 ${RETAIN_DAYS} 天）"
+  cp "$HERE/retain.sh" "$RETAIN_SH"
+  cp "$HERE/paths.sh" "$DATA_DIR/paths.sh"
+  chmod 755 "$RETAIN_SH" "$DATA_DIR/paths.sh"
+  touch "$RETAIN_LOG"
+  launchctl bootout "gui/$(id -u)/$RETAIN_LABEL" 2>/dev/null || true
+  sed -e "s|__RETAIN_SH__|$RETAIN_SH|g" \
+      -e "s|__RETAIN_DAYS__|$RETAIN_DAYS|g" \
+      -e "s|__RETAIN_LOG__|$RETAIN_LOG|g" \
+      "$HERE/launchd/local.procd.retain.plist.tmpl" > "$RETAIN_PLIST"
+  plutil -lint "$RETAIN_PLIST" >/dev/null || { echo "✗ 保留任务的 plist 语法错误" >&2; exit 1; }
+  launchctl bootstrap "gui/$(id -u)" "$RETAIN_PLIST"
+  launchctl enable "gui/$(id -u)/$RETAIN_LABEL"
+else
+  echo "▸ 跳过保留策略（PROCD_RETAIN_DAYS=0）"
+  RETAIN_DAYS="未启用"
+fi
+
 launchctl bootstrap "gui/$(id -u)" "$PLIST"
 launchctl enable "gui/$(id -u)/$LABEL"
 launchctl kickstart -k "gui/$(id -u)/$LABEL"
@@ -60,6 +83,7 @@ echo "  sqlite  : ${DB}（已采集 $N 条事件）"
 echo "  jsonl   : $DATA_DIR/events-YYYY-MM-DD.jsonl"
 echo "  log     : $LOG"
 echo "  扫描    : 每 ${SCAN_MS}ms，空闲阈值 ${IDLE_SEC}s"
+echo "  保留    : ${RETAIN_DAYS} 天（每天 03:30 清理，日志 ${RETAIN_LOG}）"
 echo "  签名    : $(codesign -dvvv "$APP" 2>&1 | awk -F= '/^Authority=/{print $2}')"
 echo
 echo "状态: launchctl print gui/$(id -u)/$LABEL | head -20"
