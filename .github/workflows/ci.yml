@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    # 必须是 macOS：proc_pidinfo / kqueue / IOKit / AppKit 在 Linux 上都不存在。
+    # macos-latest 是 Apple Silicon，与开发机一致。
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: 显示工具链版本
+        run: |
+          sw_vers
+          swift --version
+          sqlite3 --version
+
+      # check.sh 的六道门：编译 / 自检（37 项断言）/ 查询食谱 / CLI 契约 /
+      # 保留策略 / 报告脚本。全部在临时目录里跑，不碰生产数据、不需要证书。
+      - name: 六道质量门
+        run: bash check.sh
+
+      # 打包顺带校验版本号一致性（Info.plist 与 Config.swift）。
+      # --no-sign：CI runner 没有 GUI 会话，codesign 拿不到私钥会挂满 20 秒超时
+      # 才降级 adhoc。这里不采数据、不需要 TCC，直接 adhoc 更干净也更快。
+      - name: 打包（adhoc 签名 + 版本一致性校验）
+        run: bash build.sh --no-sign
+
+      - name: 版本号可读
+        run: .build/procd.app/Contents/MacOS/procd --version
+
+      - name: 帮助文本可读
+        run: .build/bin/procd --help

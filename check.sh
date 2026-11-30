@@ -22,7 +22,7 @@ bad()  { printf '  ✗ %s\n' "$1"; FAIL=$((FAIL+1)); }
 step "编译"
 mkdir -p .build/cache .build/bin
 if swiftc -O -swift-version 5 -module-cache-path .build/cache \
-     -o .build/bin/procd Sources/procd/main.swift -lsqlite3 2>/tmp/procd-build.err; then
+     -o .build/bin/procd Sources/procd/*.swift -lsqlite3 2>/tmp/procd-build.err; then
   ok "swiftc 编译通过"
 else
   bad "编译失败"; sed -n '1,20p' /tmp/procd-build.err; exit 1
@@ -86,6 +86,17 @@ run_with_timeout() {
 
 if run_with_timeout 5 ./.build/bin/procd --help; then ok "--help 退出码 0"; else bad "--help 非零退出或挂住"; fi
 
+# 版本号必须可读，且和 Info.plist 一致 —— 报 bug 时得能确定版本
+if V=$("./.build/bin/procd" --version 2>&1) && [ -n "$V" ]; then
+  PLIST_VER=$(plutil -extract CFBundleShortVersionString raw App/Info.plist 2>/dev/null)
+  case "$V" in
+    "procd $PLIST_VER") ok "--version 输出 ${V}（与 Info.plist 一致）" ;;
+    *) bad "--version 输出 \"$V\"，但 Info.plist 是 $PLIST_VER" ;;
+  esac
+else
+  bad "--version 跑不通"
+fi
+
 run_with_timeout 5 ./.build/bin/procd --db --only-jsonl
 RC=$?
 if [ "$RC" -eq 2 ]; then
@@ -100,6 +111,13 @@ fi
 # 免得留在工作区里被误当文件提交。
 rm -f -- "./--only-jsonl" "./--only-jsonl-wal" "./--only-jsonl-shm" "./--only-jsonl.lock" 2>/dev/null
 
+# --no-sign 是给 CI 用的开关，坏了 CI 就红，但本地不会发现
+if bash build.sh --no-sign >/tmp/procd-nosign.out 2>&1; then
+  ok "build.sh --no-sign 能打包"
+else
+  bad "build.sh --no-sign 失败"; tail -5 /tmp/procd-nosign.out
+fi
+
 if run_with_timeout 5 ./.build/bin/procd --bogus-flag; then
   bad "未知参数竟然成功退出"
 else
@@ -110,7 +128,7 @@ fi
 MISSING=$(./.build/bin/procd --help 2>&1 | grep -oE '^\s+--[a-z-]+' \
           | tr -d ' ' | sort -u \
           | while read -r f; do
-              grep -q "case \"$f\"" Sources/procd/main.swift || echo "$f"
+              grep -q "case \"$f\"" Sources/procd/Config.swift || echo "$f"
             done)
 if [ -z "$MISSING" ]; then ok "帮助里的 flag 全部有实现"; else bad "帮助里有未实现的 flag: ${MISSING}"; fi
 

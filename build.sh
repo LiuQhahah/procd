@@ -15,6 +15,19 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$HERE"
 
 BIN_NAME="procd"
+# --no-sign：只编译打包，不做证书签名（CI 用）。
+# CI runner 没有 GUI 会话，codesign 拿不到私钥会挂满 20 秒超时才降级 ——
+# 白白慢 20 秒，而且日志里一堆吓人的报错。CI 不采数据、不需要 TCC，
+# adhoc 足够验证「能打包」。
+NO_SIGN=0
+for a in "$@"; do
+  case "$a" in
+    --no-sign) NO_SIGN=1 ;;
+    -h|--help) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "✗ 不认识的参数: $a" >&2; exit 2 ;;
+  esac
+done
+
 APP="$HERE/.build/$BIN_NAME.app"
 MACOS_DIR="$APP/Contents/MacOS"
 RES_DIR="$APP/Contents/Resources"
@@ -23,8 +36,11 @@ CS_DIR="$HERE/.build/codesign"
 
 echo "▸ 编译"
 mkdir -p .build/cache .build/bin
+# 源码拆成了多个文件（main.swift 只放入口和运行循环）。
+# 用通配符而不是逐个列：加文件时不用改这里，也漏不掉。
+# main.swift 这个文件名是 Swift 的约定 —— 顶层代码只允许出现在这里。
 swiftc -O -swift-version 5 -module-cache-path .build/cache \
-  -o ".build/bin/$BIN_NAME" Sources/procd/main.swift -lsqlite3
+  -o ".build/bin/$BIN_NAME" Sources/procd/*.swift -lsqlite3
 
 echo "▸ 组装 $APP"
 rm -rf "$APP"
@@ -33,6 +49,7 @@ cp ".build/bin/$BIN_NAME" "$MACOS_DIR/$BIN_NAME"
 cp App/Info.plist "$APP/Contents/Info.plist"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 
+if [ "$NO_SIGN" -eq 0 ]; then
 if ! security find-identity -v -p codesigning 2>/dev/null | grep -q "$SIGN_ID"; then
   echo "▸ 首次运行：生成自签名证书 $SIGN_ID"
   mkdir -p "$CS_DIR"
@@ -124,6 +141,10 @@ if ! sign_with_timeout "$USE_ID" 20; then
   echo "  注意：adhoc 签名下 TCC 按 cdhash 记授权，改代码重编译需要重新授权。"
   echo "        procd 不需要任何 TCC 授权，所以这对采集功能没有影响。"
 fi
+else
+  echo "▸ 签名（--no-sign：adhoc，跳过证书）"
+  codesign --force --sign - --identifier "local.procd" "$APP" 2>&1 | sed 's/^/  /' || true
+fi
 
 echo "▸ 校验"
 plutil -lint "$APP/Contents/Info.plist" >/dev/null
@@ -132,6 +153,19 @@ AUTH="$(codesign -dvvv "$APP" 2>&1 | awk -F= '/^Authority=/{print $2}')"
 echo "  ✓ bundle id: $(plutil -extract CFBundleIdentifier raw "$APP/Contents/Info.plist")"
 echo "  ✓ 签名者:   ${AUTH:-adhoc}"
 echo "  ✓ 可执行:   $MACOS_DIR/$BIN_NAME"
+
+echo
+# 版本号有两个真源：App/Info.plist（签名覆盖，.app 运行时读它）和
+# Sources/procd/Config.swift 的 procdVersionFallback（裸二进制读不到 bundle 时用它）。
+# 两处漂移时 `--version` 会给出两个答案，报 bug 时没法确认版本 —— 直接拦下。
+PLIST_VER="$(plutil -extract CFBundleShortVersionString raw App/Info.plist)"
+SRC_VER="$(sed -n 's/.*procdVersionFallback = "\([^"]*\)".*/\1/p' Sources/procd/Config.swift | head -1)"
+if [ "$PLIST_VER" != "$SRC_VER" ]; then
+  echo "✗ 版本号不一致：App/Info.plist=${PLIST_VER}，Sources/procd/Config.swift=${SRC_VER}" >&2
+  echo "  两处必须同步修改，否则裸二进制与 .app 的 --version 会不同。" >&2
+  exit 1
+fi
+echo "  ✓ 版本:     ${PLIST_VER}（Info.plist 与 Config.swift 一致）"
 
 echo
 echo "产物: $APP"

@@ -239,8 +239,17 @@ PID 会被系统复用。一个 PID 上先后跑过两个进程时，只按 `pid
 > 沙箱下 `/var/folders` 的 clang module cache 也会被拒。`build.sh` 已指定 workspace 内的 module cache。
 >
 > 仓库里的 `Package.swift` 只是给编辑器/IDE 看的元数据，**不参与构建** ——
-> `build.sh:26` 直接调 `swiftc` 编译单文件。别指望 `swift build` 能用（见上一段的原因）。
+> `build.sh` 直接调 `swiftc` 编译 `Sources/procd/*.swift`。别指望 `swift build` 能用（见上一段的原因）。
 > 想跑全部检查用 `./check.sh`，它才是这个项目唯一的质量门。
+>
+> 源码按职责拆成 12 个文件（`main.swift` 只放入口和运行循环）：
+> `Support` 时钟 / `Event` 事件模型 / `Config` 参数 / `Sinks` 三个 sink + 缓冲 /
+> `ProcSys` 系统接口 / `ExitWatcher` kqueue / `ProcScanner` 扫描 /
+> `Watchers` 前台空闲锁屏 / `InstanceLock` 单实例 / `DBRecovery` 重启对账 /
+> `SelfTest` 自检 / `main` 运行循环。
+>
+> `build.sh --no-sign` 跳过证书签名（adhoc），CI 用；版本号在 `App/Info.plist` 与
+> `Sources/procd/Config.swift` 各有一处，`build.sh` 会校验一致性，漂移时直接失败。
 >
 > 打包成 `.app` 是为了 LaunchServices 索引和系统设置里显示可读路径（而不是隐藏的 `.build` 目录）。
 > 签名优先用固定的自签名证书 `procd-dev`（不是 adhoc）：将来若要用到需要 TCC 授权的接口，
@@ -356,6 +365,7 @@ v1.1 起 daemon 启动时会从库里恢复「已记过 `procStart`、还没 `pr
 --only-jsonl              只写 JSONL
 --selftest                自检系统接口与落库链路
 --status                  打印当前状态后退出
+--version, -V             打印版本号后退出
 --help                    帮助
 ```
 
@@ -370,6 +380,7 @@ v1.1 起 daemon 启动时会从库里恢复「已记过 `procStart`、还没 `pr
 | `retain.sh` | 按天删过期数据（SQLite 行 + JSONL 文件），默认 90 天 |
 | `migrate-dedupe.sh` | 老库的一次性清理，删掉重复的 `procStart` |
 | `build.sh` / `install.sh` / `uninstall.sh` | 编译打包 / 安装 / 卸载 |
+| `.github/workflows/ci.yml` | GitHub Actions：跑六道门 + 打包 + 版本校验 |
 | `paths.sh` | 所有路径的唯一来源，被上面几个脚本 source |
 
 ## 开销
