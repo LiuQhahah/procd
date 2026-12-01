@@ -238,6 +238,110 @@ func runSelfTest(buf: EventBuffer) -> Int {
         try? FileManager.default.removeItem(atPath: tmp + "-shm")
     }
 
+    // 回归 7：健康度计数与 health 表。
+    //
+    // 守的是「三个最要紧的数字只活在 daemon 内存里」那个缺口：
+    // MultiSink.backlog / droppedTotal / EventBuffer.droppedTotal 都是公开的，
+    // 但生产路径上没有任何东西消费它们 —— grep 全项目只有这里在断言。
+    // daemon 跑起来之后这些数字就随内存消失，只能人工 grep 日志。
+    // 现在它们落进 health 表，--status / --metrics 都能读回来。
+    do {
+        // ① 计数是单调递增的，且只统计写成功的
+        let c = HealthCounters.shared.snapshot()
+        let before = c.eventsWritten
+        HealthCounters.shared.recordEventsWritten(7)
+        check(HealthCounters.shared.snapshot().eventsWritten == before + 7,
+              "健康度：写出计数按条累加")
+        HealthCounters.shared.recordEventsWritten(0)
+        HealthCounters.shared.recordEventsWritten(-5)
+        check(HealthCounters.shared.snapshot().eventsWritten == before + 7,
+              "健康度：0 和负数不改变计数")
+
+        // ② 扫描空档必须记「最大值」而不是最后一次。
+        //    平均值会被 86400 次正常间隔稀释到看不出问题，而「最大 17 分钟」
+        //    一眼就知道要去看睡眠记录。
+        let t0 = HealthCounters.shared.snapshot()
+        HealthCounters.shared.recordScanTick()
+        let t1 = HealthCounters.shared.snapshot()
+        check(t1.scanTicks == t0.scanTicks + 1, "健康度：扫描轮次累加")
+        check(t1.scanGapMaxMs >= t0.scanGapMaxMs,
+              "健康度：扫描空档取最大值，不会被小间隔覆盖")
+
+        // ③ health 表能建、能写、能读回来，且 staleTables 不把它当陌生表
+        let tmp = NSTemporaryDirectory() + "procd-selftest-health-\(getpid()).db"
+        try? FileManager.default.removeItem(atPath: tmp)
+        if let sink3 = SQLiteSink(path: tmp) {
+            // 能建起来就说明 staleTables 放行了 health（否则这里返回 nil）
+            check(true, "健康度：health 表不被当成陌生表（SQLiteSink 能开库）")
+            let row = HealthRow(tsMs: nowMs(), pid: Int32(getpid()), uptimeMs: 12345,
+                                eventsWritten: 999, sinkBacklog: 3, droppedTotal: 0,
+                                scanGapMaxMs: 1020000, scanTicks: 88)
+            writeHealthRow(dbPath: tmp, row)
+            let snap = readHealthSnapshot(dbPath: tmp)
+            check(snap.row != nil, "健康度：写入后能读回一行")
+            if let r = snap.row {
+                check(r.eventsWritten == 999, "健康度：events_written 未串位（实得 \(r.eventsWritten)）")
+                check(r.sinkBacklog == 3, "健康度：sink_backlog 未串位（实得 \(r.sinkBacklog)）")
+                check(r.scanGapMaxMs == 1020000,
+                      "健康度：scan_gap_max_ms 未串位（实得 \(r.scanGapMaxMs)）")
+                check(r.scanTicks == 88, "健康度：scan_ticks 未串位（实得 \(r.scanTicks)）")
+            }
+            check(snap.isUp, "健康度：刚写的记录判定为「活着」")
+
+            // ④ daemon 停了必须能识破。这是整张表最要紧的一条：
+            //    没有它，daemon 挂掉后所有数字都停在最后一刻，看起来一切正常。
+            //
+            //    注意必须用一个**干净库**：readHealthSnapshot 取的是 max(ts_ms)，
+            //    在已有新记录的库上再插一条旧的，读回来还是新的 —— 那样这条
+            //    断言会永远通过，等于没测。第一版就踩了这个坑。
+            let staleDB = NSTemporaryDirectory() + "procd-selftest-stale-\(getpid()).db"
+            try? FileManager.default.removeItem(atPath: staleDB)
+            if let s4 = SQLiteSink(path: staleDB) { s4.close() }
+            let old = HealthRow(tsMs: nowMs() - 600_000, pid: 1, uptimeMs: 1,
+                                eventsWritten: 1, sinkBacklog: 0, droppedTotal: 0,
+                                scanGapMaxMs: 0, scanTicks: 1)
+            writeHealthRow(dbPath: staleDB, old)
+            let stale = readHealthSnapshot(dbPath: staleDB)
+            try? FileManager.default.removeItem(atPath: staleDB)
+            try? FileManager.default.removeItem(atPath: staleDB + "-wal")
+            try? FileManager.default.removeItem(atPath: staleDB + "-shm")
+            check(!stale.isUp, "健康度：10 分钟前的记录判定为「已停」")
+            check(stale.ageMs >= 590_000, "健康度：陈旧时长算对了（实得 \(stale.ageMs)ms）")
+
+            // ⑤ 没有健康记录时不能凭空造 0 —— 0 会被读成「一切正常」，
+            //    而事实是「不知道」。用 -1 让告警规则能区分。
+            let empty = NSTemporaryDirectory() + "procd-selftest-nohealth-\(getpid()).db"
+            try? FileManager.default.removeItem(atPath: empty)
+            let snap2 = readHealthSnapshot(dbPath: empty)
+            check(snap2.row == nil, "健康度：空库读不出记录")
+            let txt = renderPrometheus(snap2, dbPath: empty)
+            check(txt.contains("procd_events_written_total -1"),
+                  "健康度：无记录时指标是 -1 而不是 0")
+            check(txt.contains("procd_up 0"), "健康度：无记录时 up=0")
+            try? FileManager.default.removeItem(atPath: empty)
+
+            sink3.close()
+        } else {
+            check(false, "健康度：临时库建不起来")
+        }
+        try? FileManager.default.removeItem(atPath: tmp)
+        try? FileManager.default.removeItem(atPath: tmp + "-wal")
+        try? FileManager.default.removeItem(atPath: tmp + "-shm")
+
+        // ⑥ Prometheus 输出必须是合法形状：每行要么是注释要么是 `名字 值`
+        let live = readHealthSnapshot(dbPath: tmp + "-does-not-exist")
+        let out = renderPrometheus(live, dbPath: tmp)
+        var badLines = 0
+        for line in out.split(separator: "\n", omittingEmptySubsequences: true) {
+            let l = String(line)
+            if l.hasPrefix("#") { continue }
+            let parts = l.split(separator: " ")
+            if parts.count != 2 || Double(parts[1]) == nil { badLines += 1 }
+        }
+        check(badLines == 0, "健康度：Prometheus 每行都是「名字 值」或注释（坏行 \(badLines)）")
+        check(out.hasSuffix("\n"), "健康度：Prometheus 输出以换行结尾")
+    }
+
     print("落库:")
     let base = nowMs()
     buf.append(Event(tsMs: base, kind: .procStart, pid: 1, ppid: 0, app: "SelfTest",

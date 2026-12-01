@@ -235,6 +235,12 @@ final class ProcScanner {
             if !gone.isEmpty { alreadyRecorded.subtract(gone) }
         }
         lock.unlock()
+
+        // 健康度：记录本轮扫描完成，并顺带算出「距上一轮隔了多久」。
+        // 这个间隔是最容易被误判的指标 —— macOS 在系统睡眠期间会合并定时器，
+        // 实测出现 265 个 15–17 分钟的空档，全部落在 sleep→wake 窗口内、
+        // 醒着时一个都没有。不知道这件事就会把睡眠当成采集故障。
+        HealthCounters.shared.recordScanTick()
     }
 
     private func encodeArgs(_ args: [String]) -> String {

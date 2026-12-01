@@ -293,26 +293,29 @@ PROCD_SCAN_MS=1000 PROCD_IDLE_SEC=60 ./install.sh
 ### 直接跑（调试用）
 
 ```bash
-# 改完代码先跑这个 —— 编译 + 自检 + 查询食谱 + CLI 契约 + 保留策略 + 报告脚本，六道门
+# 改完代码先跑这个 —— 编译 + 自检 + 查询食谱 + CLI 契约 + 保留策略 + 报告脚本 + 健康度，七道门
 ./check.sh
 
 # 前台跑，日志打到终端
 ./.build/bin/procd --db /tmp/test.db --jsonl-dir /tmp
 
-# 自检：验证系统接口、落库链路，以及 23 条回归断言，不产生副作用
+# 自检：验证系统接口、落库链路，以及 55 条断言，不产生副作用
 ./.build/bin/procd --db /tmp/t.db --jsonl-dir /tmp --selftest
 
-# 看当前前台 App 和空闲状态
+# 看当前前台 App 和空闲状态（含 daemon 自己的健康度）
 ./.build/bin/procd --db /tmp/t.db --jsonl-dir /tmp --status
+
+# Prometheus 文本格式，给采集器读
+./.build/bin/procd --db /tmp/t.db --metrics
 ```
 
 `--selftest` 里除了「接口能不能读」，还有一组**回归断言**，每一条都对应这两轮
 评审修掉的一个真实 bug：时间戳单调性与墙钟追回、`duration_ms` 不受回拨污染、
 MultiSink 部分失败不重复写、缓冲溢出丢最老且计数可见、系统外壳不算前台、
-重启不重复记 `procStart`。这些断言做过变异测试 —— 把对应实现改回旧写法，
-它们会变红。
+重启不重复记 `procStart`、健康度落库与陈旧识别。这些断言做过变异测试 ——
+把对应实现改回旧写法，它们会变红。
 
-> 断言数量本身也有守卫：`check.sh` 会在断言少于 35 条时报错，
+> 断言数量本身也有守卫：`check.sh` 会在断言少于 50 条时报错，
 > 防止有人「顺手删掉测试让门变绿」。
 
 ---
@@ -363,8 +366,10 @@ v1.1 起 daemon 启动时会从库里恢复「已记过 `procStart`、还没 `pr
 --no-idle                 不记空闲状态
 --only-sqlite             只写 SQLite
 --only-jsonl              只写 JSONL
+--health-sec <n>          健康度采样间隔（默认 60，0 = 不采样）
 --selftest                自检系统接口与落库链路
---status                  打印当前状态后退出
+--status                  打印当前状态后退出（含 daemon 健康度）
+--metrics                 打印 Prometheus 指标后退出
 --version, -V             打印版本号后退出
 --help                    帮助
 ```
@@ -375,12 +380,12 @@ v1.1 起 daemon 启动时会从库里恢复「已记过 `procStart`、还没 `pr
 
 | 脚本 | 干什么 |
 | --- | --- |
-| `check.sh` | 六道门：编译 / 自检 / 查询食谱 / CLI 契约 / 保留策略 / 报告脚本 |
+| `check.sh` | 七道门：编译 / 自检 / 查询食谱 / CLI 契约 / 保留策略 / 报告脚本 / 健康度 |
 | `tools/report.sh` | 一句话回答「今天用了多久哪些软件」 |
 | `retain.sh` | 按天删过期数据（SQLite 行 + JSONL 文件），默认 90 天 |
 | `migrate-dedupe.sh` | 老库的一次性清理，删掉重复的 `procStart` |
 | `build.sh` / `install.sh` / `uninstall.sh` | 编译打包 / 安装 / 卸载 |
-| `.github/workflows/ci.yml` | GitHub Actions：跑六道门 + 打包 + 版本校验 |
+| `.github/workflows/ci.yml` | GitHub Actions：跑七道门 + 打包 + 版本校验 |
 | `paths.sh` | 所有路径的唯一来源，被上面几个脚本 source |
 
 ## 开销

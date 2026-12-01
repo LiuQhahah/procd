@@ -399,3 +399,93 @@ SELECT
 FROM event
 GROUP BY 日期
 ORDER BY 日期 DESC;
+
+
+-- ============================================================================
+-- 9. daemon 自己的健康度（health 表）
+--
+--    这张表和 event 同库，但回答的是另一个问题：**采集器本身有没有在正常干活**。
+--    event 表告诉你「发生了什么」，health 表告诉你「这些数据可不可信」。
+--
+--    为什么需要它：dropped_total / sink_backlog 以前只活在 daemon 内存里，
+--    `--status` 是另一个进程，永远看不到。现在每 60 秒落一行。
+-- ============================================================================
+SELECT
+  datetime(ts_ms/1000,'unixepoch','localtime')       AS 采样时刻,
+  round(uptime_ms/1000.0/3600, 2)                    AS 已运行小时,
+  events_written                                     AS 累计写出,
+  sink_backlog                                       AS 积压,
+  dropped_total                                      AS 累计丢弃,
+  round(scan_gap_max_ms/1000.0, 1)                    AS 扫描空档最大秒,
+  scan_ticks                                         AS 扫描轮次
+FROM health
+ORDER BY ts_ms DESC
+LIMIT 20;
+
+
+-- ============================================================================
+-- 10. 有没有丢过数据（一条 SQL 回答，不需要 grep 日志）
+--
+--     这是 health 表存在的**首要理由**。dropped_total 非 0 = 真的丢过。
+--     以前这个答案只能靠 `grep '⚠' ~/Library/Logs/procd.log` 人工翻。
+-- ============================================================================
+SELECT
+  CASE WHEN COUNT(*) = 0 THEN '没有健康记录（daemon 未启动过，或版本早于 health 表）'
+       WHEN MAX(dropped_total) = 0 THEN '✓ 至今没丢过数据'
+       ELSE '⚠ 丢过数据：累计 ' || MAX(dropped_total) || ' 条'
+  END                                                AS 结论,
+  COUNT(*)                                           AS 采样行数,
+  MAX(dropped_total)                                 AS 历史最大丢弃,
+  MAX(sink_backlog)                                  AS 历史最大积压,
+  datetime(MAX(ts_ms)/1000,'unixepoch','localtime')  AS 最近采样
+FROM health;
+
+
+-- ============================================================================
+-- 11. 采集停过吗（daemon 掉线的时间段）
+--
+--     两行之间的间隔远大于采样间隔，说明那段时间 daemon 没在跑。
+--     注意：系统睡眠也会造成间隔 —— 但 procd 的 sleep/wake 事件能区分这两者，
+--     所以下一条查询把两者对齐看。
+-- ============================================================================
+WITH h AS (
+  SELECT ts_ms,
+         LAG(ts_ms) OVER (ORDER BY ts_ms) AS prev_ms
+  FROM health
+)
+SELECT
+  datetime(prev_ms/1000,'unixepoch','localtime')  AS 断点前,
+  datetime(ts_ms/1000,'unixepoch','localtime')    AS 断点后,
+  round((ts_ms - prev_ms)/1000.0/60, 1)           AS 间隔分钟,
+  (SELECT COUNT(*) FROM event e
+    WHERE e.kind = 'sleep' AND e.ts_ms BETWEEN h.prev_ms AND h.ts_ms) > 0 AS 中间有睡眠
+FROM h
+WHERE prev_ms IS NOT NULL AND ts_ms - prev_ms > 180000
+ORDER BY ts_ms DESC
+LIMIT 20;
+
+
+-- ============================================================================
+-- 12. 扫描空档 vs 系统睡眠（验证「空档是不是睡眠导致的」）
+--
+--     这是这个项目最容易被误判的一个现象：macOS 在睡眠期间会合并定时器，
+--     实测出现 265 个 15–17 分钟的空档，**全部**落在 sleep→wake 窗口内、
+--     醒着时一个都没有。不知道这件事就会把睡眠当成采集故障。
+-- ============================================================================
+--    注意这里用 EXISTS 而不是 JOIN：一次睡眠里可能有多个 sleep 事件匹配
+--    同一个空档，JOIN 会把行数乘起来，COUNT(*) 就不再是「空档总数」了。
+SELECT
+  COUNT(*) AS 空档总数,
+  SUM(CASE WHEN EXISTS (
+        SELECT 1 FROM event e
+        WHERE e.kind = 'sleep' AND e.ts_ms BETWEEN h.prev_ms AND h.ts_ms
+      ) THEN 1 ELSE 0 END) AS 落在睡眠里的,
+  SUM(CASE WHEN EXISTS (
+        SELECT 1 FROM event e
+        WHERE e.kind = 'sleep' AND e.ts_ms BETWEEN h.prev_ms AND h.ts_ms
+      ) THEN 0 ELSE 1 END) AS 醒着时的
+FROM (
+  SELECT ts_ms, LAG(ts_ms) OVER (ORDER BY ts_ms) AS prev_ms
+  FROM health
+) h
+WHERE h.prev_ms IS NOT NULL AND h.ts_ms - h.prev_ms > 300000;

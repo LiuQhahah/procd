@@ -149,6 +149,16 @@ BEGIN IMMEDIATE;
 DELETE FROM event WHERE ts_ms < $CUTOFF_MS;
 COMMIT;
 SQL
+  # health 表也要按同一天数裁。它每小时才 60 行（一年 52 万），单看体积
+  # 可以永不清理 —— 但「保留策略」不该有例外：用户写了 --days 30，
+  # 就不该有某张表偷偷留着三年前的数据。
+  #
+  # 必须先查表在不在：老库（或还没采过样的库）没有这张表，直接 DELETE 会让
+  # sqlite3 报 "no such table" 并以非零退出 —— 实测这让整个 retain 失败，
+  # 而明明 event 的清理已经成功了。用 IF NOT EXISTS 做不到，所以先问。
+  if [ "$(sqlite3 "$DB_PATH" "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='health';")" = "1" ]; then
+    sqlite3 -cmd ".timeout 5000" "$DB_PATH" "DELETE FROM health WHERE ts_ms < $CUTOFF_MS;"
+  fi
 
   if [ "$VACUUM" -eq 1 ]; then
     echo "▸ VACUUM（重写库文件，把空闲页还给系统）"

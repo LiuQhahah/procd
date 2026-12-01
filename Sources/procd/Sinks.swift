@@ -43,7 +43,7 @@ final class SQLiteSink: Sink {
                 \(path)
                 不认识的表: \(stale.joined(separator: ", "))
 
-              当前版本只写 event 一张表。这些表不会被改动，但新事件也写不进去。
+              当前版本只写 event 和 health 两张表。这些表不会被改动，但新事件也写不进去。
 
               要么换个库：
                   procd --db '\(path).new'
@@ -93,6 +93,9 @@ final class SQLiteSink: Sink {
             closeQuietly()
             return nil
         }
+        // health 表和 event 同库：健康数据也要能和业务事件一起查
+        // （「那次缺口期间丢了几个事件」这类问题跨两张表）。
+        exec(HealthRow.createSQL)
         exec("CREATE INDEX IF NOT EXISTS idx_event_ts ON event(ts_ms);")
         exec("CREATE INDEX IF NOT EXISTS idx_event_kind_ts ON event(kind, ts_ms);")
         exec("CREATE INDEX IF NOT EXISTS idx_event_pid_start ON event(pid, start_ms);")
@@ -124,7 +127,7 @@ final class SQLiteSink: Sink {
         SELECT name FROM sqlite_master
         WHERE type='table'
           AND name NOT LIKE 'sqlite_%'
-          AND name != 'event'
+          AND name NOT IN ('event','health')
         ORDER BY name;
         """
         guard sqlite3_prepare_v2(db, sql, -1, &st, nil) == SQLITE_OK else { return nil }
@@ -479,6 +482,10 @@ final class EventBuffer {
             log("⚠ 本批 \(batch.count) 条事件写入失败，已交给 sink 重试队列（检查磁盘空间/权限/锁竞争）")
             return
         }
+        // 健康度：只统计「整批都写成功了」的条数。
+        // 放在这里而不是每个 sink 里，是因为 MultiSink 有 N 个 sink，
+        // 在那边计数会把同一条事件算 N 遍。
+        HealthCounters.shared.recordEventsWritten(batch.count)
         sink.flush()
     }
 

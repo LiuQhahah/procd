@@ -5,7 +5,7 @@
 # 「修好了」这件事没有任何东西守着。三轮评审修掉的 20 多个 bug 里，一个都
 # 没有留下能变红的断言。
 #
-# 现在：`--selftest` 里 23 条回归断言 + 这个脚本的六道门。
+# 现在：`--selftest` 里 55 条断言 + 这个脚本的七道门。
 # 任何一道门变红就非零退出，可以直接挂 pre-commit 或 CI。
 set -uo pipefail
 
@@ -38,9 +38,9 @@ else
   printf '%s\n' "$OUT" | grep '✗'
 fi
 # 断言数量本身也要守住：有人删断言比改坏代码更隐蔽。
-# 低于 35 说明回归测试被削减了（当前 37）。
+# 低于 50 说明回归测试被削减了（当前 55）。
 N=$(printf '%s\n' "$OUT" | grep -c '✓')
-if [ "$N" -lt 35 ]; then bad "断言数只有 ${N}，少于 35 —— 回归测试被删过？"; fi
+if [ "$N" -lt 50 ]; then bad "断言数只有 ${N}，少于 50 —— 回归测试被删过？"; fi
 
 # ── 门 3：查询食谱能跑通 ─────────────────────────────────────
 # 用临时库跑，不碰生产库；schema 由 --selftest 建。
@@ -213,6 +213,84 @@ else
   bad "report.sh 执行失败"; printf '%s\n' "$OUT" | head -5
 fi
 rm -rf "$PDIR"
+
+# ── 门 7：健康度与 --metrics ─────────────────────────────────
+# 健康度是「daemon 自己有没有在正常干活」的唯一答案。它的三条性质必须守住：
+#   ① daemon 停掉后 procd_up 必须变 0 —— 否则所有数字停在最后一刻、看起来正常，
+#      这比没有指标更危险（假阴性）
+#   ② 没有记录时输出 -1 而不是 0 —— 0 会被读成「一切正常」，而事实是「不知道」
+#   ③ 输出必须是合法 exposition format —— 采集器解析失败会静默丢弃整个端点
+step "健康度与 --metrics"
+
+HDIR=$(mktemp -d -t procd-health)
+HDB="$HDIR/t.db"
+./.build/bin/procd --db "$HDB" --jsonl-dir "$HDIR" --selftest >/dev/null 2>&1
+
+# ① 有健康记录 → up=1；把记录改老 10 分钟 → up=0
+sqlite3 "$HDB" "INSERT INTO health (ts_ms,pid,uptime_ms,events_written,sink_backlog,dropped_total,scan_gap_max_ms,scan_ticks)
+                VALUES ($(date +%s)000, 4242, 12345, 999, 0, 0, 1007, 88);"
+UP=$("./.build/bin/procd" --db "$HDB" --metrics 2>/dev/null | awk '/^procd_up /{print $2}')
+[ "$UP" = "1" ] && ok "daemon 新鲜 → procd_up 1" || bad "新鲜记录下 procd_up 是 ${UP:-空}，应为 1"
+
+sqlite3 "$HDB" "UPDATE health SET ts_ms = ts_ms - 600000;"
+UP=$("./.build/bin/procd" --db "$HDB" --metrics 2>/dev/null | awk '/^procd_up /{print $2}')
+[ "$UP" = "0" ] && ok "daemon 停了 10 分钟 → procd_up 0（不会假阴性）" \
+                || bad "陈旧记录下 procd_up 是 ${UP:-空}，应为 0 —— 假阴性会让告警永远不响"
+
+# --status 也必须能看出「陈旧」，否则只有机器知道、人不知道
+if ./.build/bin/procd --db "$HDB" --status 2>/dev/null | grep -q '陈旧'; then
+  ok "--status 也标出了健康度陈旧"
+else
+  bad "--status 没标出陈旧 —— 人看的那条路漏了"
+fi
+
+# ② 空库（没有 health 表）：-1 而不是 0
+EDB="$HDIR/empty.db"
+sqlite3 "$EDB" "CREATE TABLE event (id INTEGER PRIMARY KEY, ts_ms INTEGER, kind TEXT, pid INTEGER, start_ms INTEGER);"
+OUT=$("./.build/bin/procd" --db "$EDB" --metrics 2>/dev/null)
+printf '%s' "$OUT" | grep -q '^procd_events_written_total -1$' \
+  && ok "无记录时 events_written 是 -1（不是 0）" \
+  || bad "无记录时 events_written 不是 -1 —— 0 会被读成「一切正常」"
+printf '%s' "$OUT" | grep -q '^procd_up 0$' && ok "无记录时 up=0" || bad "无记录时 up 不是 0"
+
+# ③ exposition format 合法性：每行要么 # 注释，要么 `名字 值`
+BADLINE=$("./.build/bin/procd" --db "$HDB" --metrics 2>/dev/null \
+          | grep -v '^#' | grep -v '^$' \
+          | awk 'NF != 2 || $2 !~ /^-?[0-9]+(\.[0-9]+)?$/ {print; c++} END{}' | head -3)
+[ -z "$BADLINE" ] && ok "--metrics 输出是合法 exposition format" \
+                  || bad "--metrics 有非法行: ${BADLINE}"
+
+# ④ 真实采样：起一个 daemon 跑够两个采样周期，确认 health 表真的在长
+LDIR=$(mktemp -d -t procd-health-live)
+./.build/bin/procd --db "$LDIR/t.db" --jsonl-dir "$LDIR" --health-sec 5 >/dev/null 2>&1 &
+LPID=$!
+sleep 12
+kill -TERM "$LPID" 2>/dev/null
+wait "$LPID" 2>/dev/null
+HROWS=$(sqlite3 "$LDIR/t.db" "SELECT COUNT(*) FROM health;" 2>/dev/null || echo 0)
+if [ "${HROWS:-0}" -ge 2 ]; then
+  ok "运行中的 daemon 写了 ${HROWS} 行健康记录"
+  # 两行之间的 events_written 必须单调不减 —— 它是 counter，倒退说明写错了字段
+  MONO=$(sqlite3 "$LDIR/t.db" "SELECT COUNT(*) FROM (SELECT events_written AS e, LAG(events_written) OVER (ORDER BY ts_ms) AS p FROM health) WHERE p IS NOT NULL AND e < p;" 2>/dev/null || echo 0)
+  [ "${MONO:-0}" -eq 0 ] && ok "events_written 单调不减" || bad "events_written 倒退了 ${MONO} 次"
+  # scan_ticks 同理，而且必须真的在涨（停住 = 扫描挂了）
+  TICKS=$(sqlite3 "$LDIR/t.db" "SELECT MAX(scan_ticks) - MIN(scan_ticks) FROM health;" 2>/dev/null || echo 0)
+  [ "${TICKS:-0}" -gt 0 ] && ok "scan_ticks 在增长（涨了 ${TICKS} 轮）" \
+                          || bad "scan_ticks 没涨 —— 扫描可能挂了"
+  # 退出时补的那一行必须真的写了。守的是「定时采样最长有 60 秒空窗，
+  # daemon 恰好在两次采样之间退出时最终状态就缺失」——而人往往正是在它
+  # 退出之后才去查库。上面 kill -TERM 之后应该有收尾行。
+  LAST_UP=$(sqlite3 "$LDIR/t.db" "SELECT uptime_ms FROM health ORDER BY ts_ms DESC LIMIT 1;" 2>/dev/null || echo 0)
+  PREV_UP=$(sqlite3 "$LDIR/t.db" "SELECT uptime_ms FROM health ORDER BY ts_ms DESC LIMIT 1 OFFSET 1;" 2>/dev/null || echo 0)
+  if [ "${LAST_UP:-0}" -gt "${PREV_UP:-0}" ]; then
+    ok "退出时补写了最后一行健康度（uptime 从 ${PREV_UP}ms 涨到 ${LAST_UP}ms）"
+  else
+    bad "退出时没补写健康度（最后一行 uptime ${LAST_UP}ms，前一行 ${PREV_UP}ms）"
+  fi
+else
+  bad "运行 12 秒只写了 ${HROWS} 行健康记录（--health-sec 5 应至少 2 行）"
+fi
+rm -rf "$LDIR" "$HDIR"
 
 # ── 结果 ─────────────────────────────────────────────────────
 printf '\n'

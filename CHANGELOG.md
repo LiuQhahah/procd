@@ -2,6 +2,46 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [未发布]
+
+**健康度落库 + `--metrics`。** 起因是一个具体的问题：`--status` 是**另一个进程**，
+它能查到库里的数据，但看不到 daemon 内存里那三个最要紧的数字 —— 待重试队列多长、
+累计丢了多少条、缓冲溢出过几次。`MultiSink.backlog` / `droppedTotal` /
+`EventBuffer.droppedTotal` 都是 public 的，但 grep 全项目只有 `SelfTest.swift`
+在断言它们，生产路径上**没有任何消费者**。daemon 跑起来之后这些数字就随内存消失，
+只能靠人工 `grep '⚠' 日志` 去翻 —— 而 README 说的是「失败要么重试要么可见，
+绝不静默丢数据」。
+
+### 新增
+
+- **`health` 表** —— 每 `--health-sec`（默认 60）秒落一行 daemon 自己的运行状况：
+  `uptime_ms` / `events_written` / `sink_backlog` / `dropped_total` /
+  `scan_gap_max_ms` / `scan_ticks`。和 `event` 同库，所以「那次缺口期间丢了几个
+  事件」这类问题能用一条 SQL 跨两张表回答。一小时才 60 行，一年 52 万行，
+  相对 event 表可忽略，但 `retain.sh` 仍按同一天数裁 —— 保留策略不该有例外。
+- **`--status` 增加健康度段落** —— 直接给出「新鲜/陈旧」「丢过几条」「积压几条」，
+  并把「扫描空档超过 1 分钟」明确标注为「通常是系统睡眠期间的定时器合并，
+  不是采集停了」。这个现象实测有 265 个 15–17 分钟的空档，**全部**落在
+  sleep→wake 窗口内、醒着时一个都没有；不写清楚就会被当成采集故障。
+- **`--metrics`** —— Prometheus exposition format。不采集、不抢锁，可以和
+  `node_exporter` 的 textfile collector 配合，也可以挂成 launchd 定时跑。
+  关键是 `procd_up` 与 `procd_health_age_seconds`：daemon 挂掉后所有数字都会
+  停在最后一刻、看起来一切正常，只有这两个指标能识破。
+- **`check.sh` 从六道门扩到七道** —— 新增「健康度与 `--metrics`」门，9 项检查：
+  `up` 在新鲜/陈旧两种状态下分别是 1/0、`--status` 也标出陈旧、无记录时给 -1
+  而不是 0（0 会被读成「一切正常」，而事实是「不知道」）、输出是合法
+  exposition format、真实起 daemon 跑两个采样周期确认 health 表在长、
+  `events_written` 单调不减、`scan_ticks` 在涨。
+- **`tools/queries.sql` 第 9–12 条** —— 健康度历史、一条 SQL 回答「有没有丢过
+  数据」、daemon 掉线时间段、以及「扫描空档 vs 系统睡眠」的对齐查询。
+- `--selftest` 断言从 37 条增到 55 条，`check.sh` 的断言下限从 35 提到 50。
+
+### 修复
+
+- `retain.sh` 在**没有 `health` 表的老库**上会报 `no such table: health` 并以
+  非零退出 —— 而那时 event 的清理已经成功了，报错会让人以为整次清理失败。
+  改成先查 `sqlite_master` 再决定要不要删。
+
 ## [1.1.0] — 2026-11-30
 
 三轮 `/code-review` 之后的收尾：把「能采到数据」变成「能放心长期跑」。

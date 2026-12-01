@@ -20,9 +20,10 @@ jobs:
           swift --version
           sqlite3 --version
 
-      # check.sh 的六道门：编译 / 自检（37 项断言）/ 查询食谱 / CLI 契约 /
-      # 保留策略 / 报告脚本。全部在临时目录里跑，不碰生产数据、不需要证书。
-      - name: 六道质量门
+      # check.sh 的七道门：编译 / 自检（55 项断言）/ 查询食谱 / CLI 契约 /
+      # 保留策略 / 报告脚本 / 健康度与 --metrics。
+      # 全部在临时目录里跑，不碰生产数据、不需要证书。
+      - name: 七道质量门
         run: bash check.sh
 
       # 打包顺带校验版本号一致性（Info.plist 与 Config.swift）。

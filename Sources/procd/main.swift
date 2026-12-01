@@ -28,13 +28,16 @@ if case .help = mode {
       --no-idle                不记空闲状态
       --only-sqlite            只写 SQLite
       --only-jsonl             只写 JSONL
+      --health-sec <n>         健康度采样间隔，默认 60；0 = 不采样
       --selftest               自检 schema 与写入链路
       --status                 打印当前状态后退出（不采集、不抢锁）
+      --metrics                打印 Prometheus 指标后退出（不采集、不抢锁）
       --version, -V            打印版本号后退出
       --help                   显示这段帮助
 
     输出:
       SQLite  event 表，一行一个事件
+              health 表，一行一次健康度采样（daemon 自己的运行状况）
       JSONL   <jsonl-dir>/events-YYYY-MM-DD.jsonl，按天切分
 
     事件 kind:
@@ -133,10 +136,43 @@ if case .status = mode {
         // 注意：`--status` 是**另一个进程**，看不到正在跑的 daemon 内存里的
         // 待重试队列和丢弃计数。想确认有没有丢数据，看日志里的 ⚠ 行：
         //   grep '⚠' ~/Library/Logs/procd.log
-        print("丢弃计数   在 daemon 内存里，这里看不到 —— 查日志: grep '⚠' ~/Library/Logs/procd.log")
+        print("丢弃计数   见下方健康度（health 表）")
     } else {
         print("（数据库还不存在，daemon 可能没启动过）")
     }
+
+    // 健康度：这些数字以前只活在 daemon 内存里，--status 这个**另一个进程**
+    // 根本看不到。现在由 daemon 每 60 秒落一行到 health 表，这里读回来。
+    print(String(repeating: "─", count: 52))
+    let h = readHealthSnapshot(dbPath: dbPath)
+    if let r = h.row {
+        let upMin = r.uptimeMs / 60_000
+        print("健康度   \(h.isUp ? "新鲜" : "⚠ 陈旧")（\(h.ageMs / 1000) 秒前采样）")
+        print("  已运行  \(upMin / 60)h\(upMin % 60)m   扫描 \(r.scanTicks) 轮")
+        print("  已写出  \(r.eventsWritten) 条事件")
+        print("  丢弃    \(r.droppedTotal) 条\(r.droppedTotal > 0 ? "  ⚠ 丢过数据！" : "")")
+        print("  积压    \(r.sinkBacklog) 条\(r.sinkBacklog > 0 ? "  ⚠ 有 sink 写不进去" : "")")
+        let gapSec = r.scanGapMaxMs / 1000
+        // 这个数字容易被误判：macOS 在睡眠期间会合并定时器，
+        // 实测出现 265 个 15–17 分钟的空档，全部落在 sleep→wake 窗口内。
+        // 所以这里直接把「是不是睡眠导致的」讲出来，不让人自己去猜。
+        if gapSec > 60 {
+            print("  扫描空档 最大 \(gapSec) 秒 —— 超过 1 分钟通常是系统睡眠期间的"
+                  + "定时器合并，不是采集停了")
+        } else {
+            print("  扫描空档 最大 \(gapSec) 秒（正常）")
+        }
+    } else {
+        print("健康度   尚无记录（daemon 未启动过，或版本早于 health 表）")
+    }
+    exit(0)
+}
+
+// --metrics：Prometheus 文本格式，给采集器读。和 --status 给同一组事实，
+// 只是换成人以外的消费者。不采集、不抢锁。
+if case .metrics = mode {
+    print(renderPrometheus(readHealthSnapshot(dbPath: cfg.dbPath), dbPath: cfg.dbPath),
+          terminator: "")
     exit(0)
 }
 
@@ -245,6 +281,43 @@ flushTimer.schedule(deadline: .now() + 1, repeating: 1.0, leeway: .milliseconds(
 flushTimer.setEventHandler { buf.flush() }
 flushTimer.resume()
 
+// 健康度采样：把 daemon 自己的运行状况周期性落库。
+//
+// 为什么必须有这个：`MultiSink.backlog` / `droppedTotal` / `EventBuffer.droppedTotal`
+// 这三个数字是「有没有丢数据」的唯一答案，但它们活在 daemon 内存里，
+// `--status` 是**另一个进程**，永远看不到。以前只能人工 grep 日志。
+//
+// 现在每 healthSec 秒落一行 health 表，于是：
+//   - `--status` 和 `--metrics` 能读回来
+//   - 「上周三那次缺口期间丢了多少」能用一条 SQL 回答
+//   - daemon 死了 `procd_up` 会变 0（而不是所有数字停在最后一刻、看起来正常）
+let healthQueue = DispatchQueue(label: "local.procd.health", qos: .utility)
+var healthTimer: DispatchSourceTimer?
+if cfg.healthSec > 0 {
+    let t = DispatchSource.makeTimerSource(queue: healthQueue)
+    // 首次延迟 5 秒而不是立刻：让扫描先跑几轮，scanGapMax 才有意义。
+    t.schedule(deadline: .now() + 5, repeating: .seconds(cfg.healthSec),
+               leeway: .seconds(2))
+    t.setEventHandler {
+        let c = HealthCounters.shared.snapshot()
+        // backlog / droppedTotal 要现读：它们随写入实时变化，
+        // 不像 eventsWritten 那样是单调计数，快照晚了就失真。
+        let row = HealthRow(
+            tsMs: nowMs(),
+            pid: Int32(getpid()),
+            uptimeMs: c.uptimeMs,
+            eventsWritten: c.eventsWritten,
+            sinkBacklog: Int64(sink.backlog),
+            droppedTotal: Int64(sink.droppedTotal + buf.droppedTotal),
+            scanGapMaxMs: c.scanGapMaxMs,
+            scanTicks: c.scanTicks)
+        writeHealthRow(dbPath: cfg.dbPath, row)
+    }
+    t.resume()
+    healthTimer = t
+    log("健康度   → \(cfg.dbPath) (health 表，每 \(cfg.healthSec)s 一行)")
+}
+
 // 主 run loop：空闲轮询 + 前台兜底核对
 let tickTimer = Timer(timeInterval: 1.0, repeats: true) { _ in
     if cfg.watchIdle { idleWatch.poll() }
@@ -264,6 +337,22 @@ for sig in [SIGTERM, SIGINT, SIGHUP] {
     s.setEventHandler {
         log("收到信号 \(sig)，落盘退出")
         ioQueue.sync { buf.close() }
+        // 退出前补最后一行健康度。为什么值得多这一次写：
+        // 定时采样最长有 60 秒的空窗，如果 daemon 恰好在两次采样之间退出，
+        // 「最终状态」就会缺失 —— 而人往往正是在它退出之后才去查库。
+        // 这一行让 --status 在 daemon 停掉后依然能说出「它停之前是什么样」。
+        if cfg.healthSec > 0 {
+            let c = HealthCounters.shared.snapshot()
+            writeHealthRow(dbPath: cfg.dbPath, HealthRow(
+                tsMs: nowMs(),
+                pid: Int32(getpid()),
+                uptimeMs: c.uptimeMs,
+                eventsWritten: c.eventsWritten,
+                sinkBacklog: Int64(sink.backlog),
+                droppedTotal: Int64(sink.droppedTotal + buf.droppedTotal),
+                scanGapMaxMs: c.scanGapMaxMs,
+                scanTicks: c.scanTicks))
+        }
         lock?.release()
         exit(0)
     }

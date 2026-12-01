@@ -16,6 +16,12 @@ struct Config {
     var argvMaxBytes: Int = 2048
     var watchForeground: Bool = true
     var watchIdle: Bool = true
+    /// 健康度采样间隔（秒）。0 = 不采样。
+    ///
+    /// 60 秒是个折中：采样太密会和事件写入抢库锁，太疏则 daemon 挂掉后
+    /// `procd_up` 要很久才变 0。这个表每小时才 60 行，一年 52 万行 —— 和
+    /// event 表比可以忽略，所以不需要单独设保留策略。
+    var healthSec: Int = 60
 }
 
 /// 启动模式。用 enum 而不是把 "help" 塞进名为 err 的字符串里 ——
@@ -23,6 +29,7 @@ struct Config {
 enum Mode {
     case run          // 正常采集
     case status       // 只打印状态后退出
+    case metrics      // 只打印 Prometheus 指标后退出
     case selftest     // 跑自检
     case help         // 打印用法
     case version      // 打印版本号
@@ -92,9 +99,16 @@ func parseArgs() -> (Config, Mode) {
         case "--no-idle": cfg.watchIdle = false
         case "--only-sqlite": cfg.writeJSONL = false
         case "--only-jsonl": cfg.writeSQLite = false
+        case "--health-sec":
+            guard let v = takeValue("--health-sec"), let n = Int(v) else {
+                return (cfg, .badArgument("--health-sec 需要一个整数（秒）"))
+            }
+            // 下限 5 秒：再密就是在和事件写入抢锁，而健康度不需要秒级分辨率。
+            cfg.healthSec = n <= 0 ? 0 : max(5, n)
         case "--selftest": mode = .selftest
         case "--version", "-V": mode = .version
         case "--status": mode = .status
+        case "--metrics": mode = .metrics
         case "--help", "-h": return (cfg, .help)
         default: return (cfg, .badArgument(a[i]))
         }
