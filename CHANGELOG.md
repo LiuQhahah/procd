@@ -41,6 +41,16 @@
 - `retain.sh` 在**没有 `health` 表的老库**上会报 `no such table: health` 并以
   非零退出 —— 而那时 event 的清理已经成功了，报错会让人以为整次清理失败。
   改成先查 `sqlite_master` 再决定要不要删。
+- **CI 从不由 push 触发** —— `ci.yml` 写的是 `branches: [main]`，而仓库实际分支
+  是 `master`，所以只有手动 `workflow_dispatch` 能跑。从 activityd 复制配置时
+  没跟着改分支名（activityd 那边确实是 `main`，所以那边一直正常）。
+
+### 发布卫生
+
+- 补 `v1.1.0` tag（打在 `3c94422`，即 1.1.0 的 CHANGELOG 段落定稿的那个 commit）。
+  之前 `--version` 报 1.1.0、CHANGELOG 有 `[1.1.0]` 段落，但仓库一个 tag 都没有。
+- README 补 CI / Release / License 三个徽章，与 activityd 一致。
+- `LICENSE` 的版权人从 `qiang_liu` 改为 `Qiang Liu`，与 activityd 和 git 提交身份统一。
 
 ## [1.1.0] — 2026-11-30
 

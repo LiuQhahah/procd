@@ -1,5 +1,9 @@
 # procd
 
+[![CI](https://github.com/LiuQhahah/procd/actions/workflows/ci.yml/badge.svg)](https://github.com/LiuQhahah/procd/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/LiuQhahah/procd)](https://github.com/LiuQhahah/procd/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 macOS 上常驻采集**进程的生死、前台切换、用户空闲/锁屏/睡眠的原始事件**，落成数据。
 
 **它只做这一件事**：采集 + 落盘。不聚合、不统计、不分析、不出报表、不判断你干了什么。
