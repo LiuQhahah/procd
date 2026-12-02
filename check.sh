@@ -5,7 +5,7 @@
 # 「修好了」这件事没有任何东西守着。三轮评审修掉的 20 多个 bug 里，一个都
 # 没有留下能变红的断言。
 #
-# 现在：`--selftest` 里 55 条断言 + 这个脚本的七道门。
+# 现在：`--selftest` 里 55 条断言 + 这个脚本的八道门。
 # 任何一道门变红就非零退出，可以直接挂 pre-commit 或 CI。
 set -uo pipefail
 
@@ -291,6 +291,84 @@ else
   bad "运行 12 秒只写了 ${HROWS} 行健康记录（--health-sec 5 应至少 2 行）"
 fi
 rm -rf "$LDIR" "$HDIR"
+
+# ── 门 8：跨库关联查询 ───────────────────────────────────────
+# tools/correlate.sql 依赖 activityd 的库，CI 上没有它 —— 所以这里造两个
+# 最小形状的库来验语法，不碰真实数据。
+#
+# 守两件事：
+#   ① SQL 语法没坏（6 条都能跑完，不报错）
+#   ② correlate.sh 的路径替换真的生效（占位符没被替换时会报 unable to open）
+#
+# 第 ② 点是关键：SQLite 的 ATTACH 不接受变量，占位符替换是唯一的办法，
+# 而替换漏掉一个就是一个只在别人机器上才炸的 bug。
+step "跨库关联查询"
+CDIR=$(mktemp -d -t procd-correlate)
+CADB="$CDIR/act.db"
+CPDB="$CDIR/prc.db"
+
+# activityd 形状：有 keycode/chars/hash/bytes 这几列（retain.sh 靠它们识别）
+sqlite3 "$CADB" "
+CREATE TABLE event(id INTEGER PRIMARY KEY, ts_ms INTEGER, kind TEXT, app TEXT,
+  bundle TEXT, keycode INTEGER, chars TEXT, is_repeat INTEGER, content TEXT,
+  hash TEXT, bytes INTEGER, src TEXT);
+INSERT INTO event(ts_ms,kind,app,bundle,keycode,src) VALUES
+  (1000,'key','Firefox','org.mozilla.firefox',9,'tap'),
+  (2000,'key','Firefox','org.mozilla.firefox',9,'tap'),
+  (3000,'clipboard','Firefox','org.mozilla.firefox',NULL,'poll');
+" 2>/dev/null || bad "建 activityd 形状的临时库失败"
+
+# procd 形状：有 health 表（correlate.sql 第 3 条要用它算重启窗口）
+sqlite3 "$CPDB" "
+CREATE TABLE event(id INTEGER PRIMARY KEY, ts_ms INTEGER, kind TEXT, pid INTEGER,
+  ppid INTEGER, app TEXT, bundle TEXT, path TEXT, start_ms INTEGER,
+  duration_ms INTEGER, cpu_ms INTEGER, content TEXT, src TEXT);
+CREATE TABLE health(ts_ms INTEGER PRIMARY KEY, pid INTEGER, uptime_ms INTEGER,
+  events_written INTEGER, sink_backlog INTEGER, dropped_total INTEGER,
+  scan_gap_max_ms INTEGER, scan_ticks INTEGER);
+INSERT INTO event(ts_ms,kind,app,bundle,src) VALUES
+  (900,'foreground','Firefox','org.mozilla.firefox','workspace'),
+  (2500,'foreground','Firefox','org.mozilla.firefox','workspace');
+INSERT INTO health(ts_ms,pid,uptime_ms,events_written,sink_backlog,dropped_total,
+  scan_gap_max_ms,scan_ticks) VALUES (5000,1,4000,3,0,0,1000,4);
+" 2>/dev/null || bad "建 procd 形状的临时库失败"
+
+if PROCD_DB="$CPDB" ACTIVITYD_DB="$CADB" ./tools/correlate.sh >/tmp/procd-corr.out 2>/tmp/procd-corr.err; then
+  ok "tools/correlate.sql 全量跑通（$(wc -l < /tmp/procd-corr.out | tr -d ' ') 行输出）"
+else
+  bad "correlate.sql 报错"; sed -n '1,5p' /tmp/procd-corr.err
+fi
+
+# 6 条查询逐条跑，确认 --query N 的切片没把 ATTACH 头切掉
+QBAD=0
+for i in 1 2 3 4 5 6; do
+  if ! PROCD_DB="$CPDB" ACTIVITYD_DB="$CADB" ./tools/correlate.sh --query "$i" >/dev/null 2>&1; then
+    bad "correlate.sh --query $i 失败"; QBAD=1
+  fi
+done
+[ "$QBAD" -eq 0 ] && ok "6 条查询逐条可跑（--query 1–6）"
+
+# 占位符没被替换时必须报错，而不是静默跑出空结果。
+# 必须在临时目录里跑：SQLite 的 ATTACH 会**真的创建**名为 __ACT_DB__ 的
+# 空文件，在仓库根目录跑一次就多两个垃圾文件（实测踩到，还被 git status 看到）。
+if ( cd "$CDIR" && sqlite3 :memory: < "$HERE/tools/correlate.sql" >/dev/null 2>&1 ); then
+  bad "correlate.sql 里的 __ACT_DB__ 占位符被直接执行也没报错 —— 替换逻辑失效了"
+else
+  ok "占位符未替换时按预期报错（说明替换是真在起作用）"
+fi
+rm -f "$CDIR/__ACT_DB__" "$CDIR/__PRC_DB__"
+
+# 路径里有单引号必须拒绝，而不是拼出语法错误的 SQL
+SQUOTE_DIR="$CDIR/it's"
+mkdir -p "$SQUOTE_DIR"
+cp "$CPDB" "$SQUOTE_DIR/prc.db"
+if PROCD_DB="$SQUOTE_DIR/prc.db" ACTIVITYD_DB="$CADB" ./tools/correlate.sh >/dev/null 2>&1; then
+  bad "路径带单引号时没有拒绝，会拼出语法错误的 SQL"
+else
+  ok "路径带单引号时拒绝执行（家目录带撇号的用户名很常见）"
+fi
+
+rm -rf "$CDIR"
 
 # ── 结果 ─────────────────────────────────────────────────────
 printf '\n'

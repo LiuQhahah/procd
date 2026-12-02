@@ -297,7 +297,7 @@ PROCD_SCAN_MS=1000 PROCD_IDLE_SEC=60 ./install.sh
 ### 直接跑（调试用）
 
 ```bash
-# 改完代码先跑这个 —— 编译 + 自检 + 查询食谱 + CLI 契约 + 保留策略 + 报告脚本 + 健康度，七道门
+# 改完代码先跑这个 —— 编译 + 自检 + 查询食谱 + CLI 契约 + 保留策略 + 报告脚本 + 健康度 + 跨库关联，八道门
 ./check.sh
 
 # 前台跑，日志打到终端
@@ -384,12 +384,13 @@ v1.1 起 daemon 启动时会从库里恢复「已记过 `procStart`、还没 `pr
 
 | 脚本 | 干什么 |
 | --- | --- |
-| `check.sh` | 七道门：编译 / 自检 / 查询食谱 / CLI 契约 / 保留策略 / 报告脚本 / 健康度 |
+| `check.sh` | 八道门：编译 / 自检 / 查询食谱 / CLI 契约 / 保留策略 / 报告脚本 / 健康度 / 跨库关联 |
 | `tools/report.sh` | 一句话回答「今天用了多久哪些软件」 |
+| `tools/correlate.sql` | 6 条跨库关联查询（和 activityd 的库 join） |
 | `retain.sh` | 按天删过期数据（SQLite 行 + JSONL 文件），默认 90 天 |
 | `migrate-dedupe.sh` | 老库的一次性清理，删掉重复的 `procStart` |
 | `build.sh` / `install.sh` / `uninstall.sh` | 编译打包 / 安装 / 卸载 |
-| `.github/workflows/ci.yml` | GitHub Actions：跑七道门 + 打包 + 版本校验 |
+| `.github/workflows/ci.yml` | GitHub Actions：跑八道门 + 打包 + 版本校验 |
 | `paths.sh` | 所有路径的唯一来源，被上面几个脚本 source |
 
 ## 开销
@@ -609,6 +610,38 @@ PROCD_RETAIN_DAYS=0  ./install.sh    # 不装保留任务，自己管
 
 两个都装、都跑，数据各自独立。想合起来分析就自己 join 两个库（注意两边的 `event` 表结构不同，
 不要混用同一个库 —— procd 会检测到并拒绝启动）。
+
+### 跨库关联查询
+
+`tools/correlate.sql` 里有 6 条现成的跨库查询，直接跑：
+
+```bash
+sqlite3 -header -column :memory: < tools/correlate.sql
+```
+
+| # | 回答什么 |
+| --- | --- |
+| 1 | 每个 App 里实际打了多少字（以「谁在前台」为准，不以按键自报为准） |
+| 2 | 前台切换之后多久才开始打字（换 App 的启动摩擦） |
+| 3 | 前台是 A 但按键来自 B —— 找出「后台在吃按键」的异常 |
+| 4 | 两库一致率体检（一条 SQL 判断两个采集器还在不在同一页上） |
+| 5 | 复制之后多久粘贴，跨 App 的那种 |
+| 6 | 系统睡眠期间到底有没有漏采（用 procd 的 sleep/wake 当权威时间线） |
+
+**为什么必须用 `:memory:` 当主库**：两个库都有 `event` 表，同名表在 ATTACH 后会以主库优先，
+直接打开 `procd.db` 当主库再 ATTACH `activity.db`，写 `event` 会静默读到 procd 自己的。
+
+**关联键用 `bundle` 不用 `app`**：`app` 是显示名，会随系统语言和版本变化；`bundle` 是反向域名，
+稳定且唯一。实测当前两库的 `app` 与 `bundle` 恰好一对一，但那是巧合。
+
+**为什么必须容忍 3 秒容差**：procd 1 秒扫一次，activityd 的 tap 是事件驱动的。前台切换发生在
+两次扫描之间时，会出现「按键说在 A、前台说在 B」。实测最近 24 小时的 15,160 次按键：
+15,152 次完全一致（99.95%），3 次是 3 秒内的采样偏差，5 次落在 daemon 重启窗口
+（activityd 16:55:07 就绪、procd 16:55:25 才写出第一行 health，中间那几秒 procd 还没建立
+前台状态）。**差值 ≤ 3 秒的不一致是采样偏差，不是数据错误。**
+
+这条经验写进了第 3 条查询的判定列：它会自动把「采样偏差」和「daemon 重启窗口」标出来，
+只剩真正值得查的行。
 
 ---
 
